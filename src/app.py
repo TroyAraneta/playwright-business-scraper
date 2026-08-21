@@ -157,11 +157,30 @@ class ParsedPage:
     meta: dict[str, str] = field(default_factory=dict)
     elements: list[TextElement] = field(default_factory=list)
     text_parts: list[str] = field(default_factory=list)
+    ld_json: list[str] = field(default_factory=list)
 
 
 
 PHONE_PATTERN = re.compile(
-    r"\+?\b(?:\d{1,3}[\s.-]?)?\(?\d{2,5}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,9}\b"
+    r"\+?\(?\b(?:\d{1,3}[\s.-]?)?\(?\d{2,5}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,9}\b"
+)
+
+# Labels of business/tax identifier numbers that a phone-looking digit run
+# must never be mistaken for (ABN, ACN, VAT, EIN, ...).  The regex is anchored
+# at the end of the preceding text, and only whitespace/punctuation (plus an
+# optional "No."/"Number"/"#" qualifier) may separate the label from the
+# digits, so a label sitting elsewhere in a sentence is deliberately not a
+# match.  Longer/layered forms are listed before the bare acronyms so the
+# alternation picks the full label first.
+BUSINESS_IDENTIFIER_RE = re.compile(
+    r"(?i)\b(?:"
+    r"abn\s*/\s*acn|acn\s*/\s*abn|"
+    r"australian\s+(?:business|company)\s+number|"
+    r"company\s+number|registration\s+number|business\s+number|"
+    r"vat(?:\s+(?:number|id|no\.?))?|"
+    r"tax(?:\s+(?:id|number|no\.?|identification\s+number))?|"
+    r"abn|acn|abr|crn|duns|ein|gst"
+    r")(?:\s*(?:no\.?|number|#))?[\s:#.\-()]*$"
 )
 
 SOCIAL_PATTERNS = {
@@ -185,23 +204,562 @@ def extract_socials(page: ParsedPage) -> dict[str, str]:
                     socials[name] = match.group(0).rstrip("/")
     return socials
 
-def extract_phones(page: ParsedPage) -> list[str]:
-    phones = set()
+def extract_phones(page: ParsedPage, country: str | None = None) -> list[str]:
+    """Return the phones found on ``page``, sorted, with noise removed."""
+    return sorted(p for p, _, _ in _extract_phones_scored(page, country))
+
+
+def _extract_phones_scored(
+    page: ParsedPage,
+    country: str | None = None,
+) -> list[tuple[str, bool, bool]]:
+    """Extract phones, each tagged with its source confidence.
+
+    Returns ``(phone, from_tel, from_structured)`` triples in encounter order,
+    ordered by source: ``tel:`` links first (highest confidence), then
+    JSON-LD/schema.org ``telephone`` values, then visible-text regex as a
+    fallback.  Every candidate is filtered by :func:`_phone_is_plausible` and
+    bare trailing noise (a suite or stray number) is stripped first.
+    """
+    from urllib.parse import unquote
+
+    found: list[tuple[str, bool, bool]] = []
+    seen: set[str] = set()
+
     for link in page.links:
         if link.href.lower().startswith("tel:"):
-            from urllib.parse import unquote
             phone = unquote(link.href.removeprefix("tel:")).strip()
             phone = re.sub(r"\s+", " ", phone).strip()
-            if phone:
-                phones.add(phone)
-    matches = PHONE_PATTERN.findall(page.text)
-    for match in matches:
-        clean = match.strip(" .,:;-()[]")
-        digits = re.sub(r"\D", "", clean)
-        if 7 <= len(digits) <= 15:
-            if not (len(digits) == 8 and digits.startswith("202")) and not digits.startswith("0000"):
-                phones.add(clean)
-    return sorted(list(phones))
+            phone = _strip_noise_suffix(phone, country)
+            if phone and _phone_is_plausible(phone, country):
+                if phone not in seen:
+                    seen.add(phone)
+                    found.append((phone, True, False))
+
+    for phone in _ld_json_telephones(page):
+        clean = _strip_noise_suffix(phone, country)
+        if clean and _phone_is_plausible(clean, country):
+            if clean not in seen:
+                seen.add(clean)
+                found.append((clean, False, True))
+
+    for match in PHONE_PATTERN.finditer(page.text):
+        # A visible-text match preceded directly by a business/tax identifier
+        # label (ABN, ACN, VAT, EIN, ...) is an identifier value, not a phone.
+        if _is_business_identifier(page.text, match.start()):
+            continue
+        # Trim surrounding noise, but never a leading '(' or '+': both are
+        # valid starts of a phone number, and stripping them would turn
+        # "(310) 749-8797" into the unbalanced "310) 749-8797".
+        clean = _strip_noise_suffix(match.group(0).rstrip(" .,:;-()[]").lstrip(" .,:;-)[]"), country)
+        if clean and _phone_is_plausible(clean, country):
+            if clean not in seen:
+                seen.add(clean)
+                found.append((clean, False, False))
+
+    return found
+
+
+def _iter_ld_json_telephones(node: object):
+    """Yield ``telephone`` string values found anywhere in JSON-LD data."""
+    if isinstance(node, dict):
+        telephone = node.get("telephone")
+        if isinstance(telephone, str):
+            yield telephone
+        for value in node.values():
+            yield from _iter_ld_json_telephones(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _iter_ld_json_telephones(value)
+
+
+def _ld_json_telephones(page: ParsedPage) -> list[str]:
+    """Collect ``telephone`` values from JSON-LD/schema.org blocks."""
+    found: list[str] = []
+    for block in page.ld_json:
+        try:
+            data = json.loads(block)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for telephone in _iter_ld_json_telephones(data):
+            if telephone.strip():
+                found.append(telephone.strip())
+    return found
+
+
+def _phone_digits(raw: str) -> str:
+    """Return the digit-only form of a phone string."""
+    return re.sub(r"\D", "", raw)
+
+
+def _au_national_valid(national: str) -> bool:
+    """Return True when *national* is a valid Australian national number.
+
+    Australian national numbers are 10 digits: mobiles ``04XXXXXXXX``,
+    landlines ``02/03/07/08 XXXXXXXX``, and service numbers ``1300/1800
+    XXXXXX``.  The international form drops the leading trunk ``0``, so
+    ``403454199`` and ``293511111`` are valid international shapes while
+    ``73630143190`` (11 digits, no trunk) is not.
+    """
+    if national.startswith("0"):
+        if len(national) != 10:
+            return False
+        return national.startswith(("02", "03", "04", "07", "08", "13", "180"))
+    if national.startswith("1"):
+        # Service numbers keep the leading 1 in international form
+        # (``+61 1300 799 751``), so the prefix is preserved.
+        return len(national) == 10 and national.startswith(("13", "180"))
+    return len(national) == 9 and national[0] in "23478"
+
+
+_COUNTRY_HINTS = (
+    ("australia", "au"),
+    ("australian", "au"),
+    ("united states", "us"),
+    ("usa", "us"),
+    ("u.s.a.", "us"),
+    ("canada", "ca"),
+    ("canadian", "ca"),
+    ("united kingdom", "gb"),
+    ("england", "gb"),
+    ("scotland", "gb"),
+    ("wales", "gb"),
+)
+
+
+def _country_code(hint: str | None) -> str | None:
+    """Return the country code hinted by a location string, or None.
+
+    Used as the country hint for phone validation/normalization.  Only
+    unambiguous country words are matched so a state like "CA" is never
+    mistaken for Canada; unknown hints return None (structural fallback).
+    """
+    if not hint:
+        return None
+    lowered = hint.lower()
+    for alias, code in _COUNTRY_HINTS:
+        if alias in lowered:
+            return code
+    return None
+
+
+# An explicit extension marker ("ext.", "extension", "#", "x") plus digits,
+# and a bare whitespace-separated trailing digit run (a possible suite or
+# stray number).  The two are handled differently: an explicit extension is a
+# real dialable destination and is preserved; a bare run is ambiguous noise
+# and is stripped when it can only be extra.
+_PHONE_EXTENSION_RE = re.compile(
+    r"\s*(?:ext\.?|extension|#|(?<!\w)x)\s*\d{1,6}\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_EXT_RE = re.compile(r"\s+\d{1,6}\s*$")
+
+
+def _extract_extension(raw: str) -> str:
+    """Return the digit-only extension for an explicitly-marked extension
+    (``ext.``, ``extension``, ``#``, ``x``), or ``""`` when there is none."""
+    match = _PHONE_EXTENSION_RE.search(raw)
+    if match:
+        return _phone_digits(match.group(0))
+    return ""
+
+
+def _extension_text(raw: str) -> str:
+    """Return the raw extension suffix (``ext. 205``, ``x42``) verbatim, or
+    ``""`` when there is none.  Used to keep the extension readable after the
+    main number is re-formatted."""
+    match = _PHONE_EXTENSION_RE.search(raw)
+    if match:
+        return match.group(0).strip()
+    return ""
+
+
+def _strip_noise_suffix(raw: str, country: str | None = None) -> str:
+    """Remove a trailing bare digit-run (``323-346-9393 3000`` -> ``323-346-9393``).
+
+    A bare run is only removed when what remains is a complete 10/11-digit
+    US/Canada number (or, with a ``country`` hint, a complete Australian
+    number), so it can only be an extension, suite or stray number.  Numbers
+    with an explicit extension marker are left untouched, and international
+    numbers are never truncated because dropping their last group would not
+    leave a complete local number.
+    """
+    if _extract_extension(raw):
+        return raw  # explicit extension — a real destination, keep it intact
+    match = _TRAILING_EXT_RE.search(raw)
+    if match:
+        remainder = _phone_digits(raw[: match.start()])
+        if len(remainder) == 10 or (len(remainder) == 11 and remainder.startswith("1")):
+            return raw[: match.start()].rstrip()
+        if country == "au" and (
+            _au_national_valid(remainder)
+            or (remainder.startswith("61") and _au_national_valid(remainder[2:]))
+        ):
+            return raw[: match.start()].rstrip()
+    return raw
+
+
+def _main_number_digits(raw: str, country: str | None = None) -> str:
+    """Digit-only dialable main number, excluding extensions and noise."""
+    stripped = _strip_noise_suffix(raw, country)
+    stripped = _PHONE_EXTENSION_RE.sub("", stripped)
+    return _phone_digits(stripped)
+
+
+def _looks_like_year_sequence(raw: str) -> bool:
+    """Return True when every digit-run in ``raw`` is a consecutive year.
+
+    Catches the "Established 2006 2007 2008 2009 2010 2011" false positive,
+    which the structural checks see as a plausible 12-digit number.  All runs
+    must be 4-digit years and each must be exactly one more than the previous.
+    """
+    runs = re.findall(r"\d+", raw)
+    if len(runs) < 2:
+        return False
+    if not all(len(run) == 4 for run in runs):
+        return False
+    years = []
+    for run in runs:
+        year = int(run)
+        if not (1000 <= year <= 2099):
+            return False
+        years.append(year)
+    return all(hi == lo + 1 for lo, hi in zip(years, years[1:]))
+
+
+def _au_active(country: str | None, raw: str, main: str) -> bool:
+    """Return True when Australia-specific handling should apply to *raw*.
+
+    The AU rules fire with an explicit ``"au"`` hint, or when the number
+    itself is unambiguously Australian: an international ``+61`` form, or a
+    bare national mobile/service shape (``04``/``13``/``180``) that no other
+    country's dialing plan starts with.  Bare shapes must be exactly 10 digits
+    because AU nationals are 10-digit numbers — this keeps the US 11-digit
+    ``1-800`` toll-free form (also ``1800``-prefixed) out of the AU branch.
+    Bare landlines (``02``/``03``/``07``/``08``) are left out because UK
+    numbers share those prefixes — they only get AU treatment under an
+    explicit hint.
+    """
+    return (
+        country == "au"
+        or (raw.startswith("+") and main.startswith("61"))
+        or (
+            not raw.startswith("+")
+            and len(main) == 10
+            and main.startswith(("04", "13", "180"))
+        )
+    )
+
+
+def _phone_is_plausible(raw: str, country: str | None = None) -> bool:
+    """Return True when ``raw`` looks like a real phone number.
+
+    The dialable main number must be 7-13 digits (every common international
+    business number fits; 14+ digit strings are where ZIP codes or glued
+    double numbers live).  Placeholder runs (``0000000000``, ``1111111111``),
+    ``0000`` prefixes, the known 8-digit ``202`` false positive, short
+    unformatted digit-runs (the page-ID / code shape), a 5-digit leading run
+    that does not start with ``0`` (a ZIP code, not a phone prefix), and a
+    sequence of consecutive years are rejected.  Two structural shapes are
+    also impossible as dialable numbers: a ``+`` prefix whose first digits are
+    ``0`` (``00`` is the international access prefix, never a country code)
+    and a first local digit-run of exactly 4 non-zero digits totalling 10
+    digits (no phone format uses a 4-digit area code, country code, or
+    non-zero trunk prefix).
+
+    With a ``country`` hint, the structural checks are replaced by that
+    country's rules: for ``au``, numbers must be a valid Australian national
+    number (bare 10-digit ``0``-prefixed shapes or ``+61`` international
+    forms), while an explicit non-AU country code (``+44 ...``) is kept as a
+    real international number.  Without a hint, the US/Canada structural
+    heuristics below apply unchanged.
+    """
+    main = _main_number_digits(raw, country)
+    if not (7 <= len(main) <= 13):
+        return False
+    if len(set(main)) == 1:
+        return False  # all-same-digit placeholder
+    if main.startswith("0000"):
+        return False
+    if len(main) == 8 and main.startswith("202"):
+        return False  # existing false-positive filter
+    if raw.startswith("+") and main.startswith("0"):
+        return False  # "00" is the access prefix, not a country code
+    if _looks_like_year_sequence(raw):
+        return False  # "2006 2007 2008" — a run of years, not a phone
+    if _au_active(country, raw, main):
+        if raw.startswith("+"):
+            if not main.startswith("61"):
+                return True  # explicit non-AU country code: keep it
+            return _au_national_valid(main[2:])
+        # ``_au_national_valid`` already covers every bare national form: the
+        # 0-trunk mobiles/landlines, and the 13/180 service numbers whose
+        # leading ``1`` must not be dropped.
+        return _au_national_valid(main)
+    if not any(ch in raw for ch in "()-.+ "):
+        if 7 <= len(main) <= 9:
+            return False  # bare short run is likely an ID or code, not a phone
+    runs = re.findall(r"\d+", raw)
+    local = runs[1:] if raw.startswith("+") and runs and runs[0] == "1" else runs
+    if (
+        local
+        and len(local[0]) == 4
+        and not local[0].startswith("0")
+        and sum(len(r) for r in local) == 10
+    ):
+        return False  # "3000 600 375" — a 4-digit first run is not a phone prefix
+    lead = re.match(r"\D*(\d+)", raw)
+    if lead:
+        lead_digits = lead.group(1)
+        if len(lead_digits) == 5 and not lead_digits.startswith("0"):
+            return False  # "90027 323-741" — a ZIP glued to a phone, not a number
+    return True
+
+
+def _is_business_identifier(text: str, start: int) -> bool:
+    """Return True when the digit match beginning at ``start`` in ``text`` is
+    immediately preceded by a business/tax identifier label.
+
+    ``ABN 73 630 143 190`` is an identifier value, never a phone.  Only the
+    visible-text fallback uses this: ``tel:`` links and JSON-LD ``telephone``
+    fields are explicit phone declarations and carry no label context.  The
+    label must be directly adjacent — only whitespace/punctuation (plus an
+    optional ``No.``/``Number``/``#`` qualifier) may sit between it and the
+    digits — so a sentence like "our ABN is listed below 73 630 143 190" is
+    deliberately left alone.
+    """
+    return BUSINESS_IDENTIFIER_RE.search(text[:start]) is not None
+
+
+def _phone_dedup_key(raw: str, country: str | None = None) -> str:
+    """Return a normalized key used to recognize one number in many formats.
+
+    For US/Canada, an 11-digit string starting with '1' is a number with its
+    country code (e.g. ``+13107498797`` == ``(310) 749-8797``), so the leading
+    '1' is dropped for comparison.  For Australia, the international ``+61``
+    form is folded onto its national equivalent (``+61 403 454 199`` ==
+    ``0403 454 199``).  The country code is still kept in the exported text —
+    only the comparison key drops it.
+
+    An explicitly-marked extension (``+1 213-382-5888 ext 205``) is a different
+    dialable destination, so its digits are part of the key and a main line
+    with and without an extension stay separate.  Bare trailing noise
+    (``323-346-9393 3000`` == ``323-346-9393``) is removed first.
+    """
+    main = _main_number_digits(raw, country)
+    if _au_active(country, raw, main):
+        if len(main) == 11 and main.startswith("61") and main[2] not in "0":
+            main = "0" + main[2:]  # +61 403 454 199 -> 0403 454 199
+        elif len(main) == 12 and main.startswith("61"):
+            main = main[2:]  # +61 1300 799 751 -> 1300 799 751
+    elif len(main) == 11 and main.startswith("1"):
+        main = main[1:]
+    return main + _extract_extension(raw)
+
+
+def _is_malformed(raw: str) -> bool:
+    """Return True for shapes that look like a botched phone capture."""
+    if raw.count("(") != raw.count(")"):
+        return True  # unbalanced parens, e.g. "310) 749-8797"
+    if ")(" in raw or "()" in raw:
+        return True
+    return False
+
+
+def _phone_format_score(raw: str) -> tuple[int, int]:
+    """Rank how human-readable a phone's formatting is.  Higher is better.
+
+    Used to pick the best copy when several formats of the same number exist:
+    grouped/separated beats a bare digit run, balanced parens (area-code
+    grouping) and an explicit '+' country code add extra weight.
+    """
+    score = 0
+    if any(ch in raw for ch in "()-. "):
+        score += 10  # grouped/separated format beats a bare digit run
+    if "(" in raw and ")" in raw:
+        score += 3  # balanced area-code grouping
+    if raw.startswith("+"):
+        score += 3  # explicit country code
+    return (score, len(raw))
+
+
+def _phone_quality(
+    raw: str,
+    from_tel: bool = False,
+    on_contact: bool = False,
+    from_structured: bool = False,
+) -> tuple[int, int]:
+    """Rank how worth exporting a phone number is.  Higher is better.
+
+    Source reliability dominates: a clickable ``tel:`` link is the strongest
+    signal, then a number from structured data (JSON-LD/schema.org), then a
+    number found on a Contact page, then an explicit country code, then nice
+    formatting.  Malformed captures are penalized.
+    """
+    score = 0
+    if on_contact:
+        score += 15  # Contact-page numbers are the most relevant
+    if from_tel:
+        score += 40  # a tel: link is a reliable, dialable signal
+    if from_structured:
+        score += 20  # structured data is authoritative when present
+    if raw.startswith("+"):
+        score += 6  # explicit country code
+    if _extract_extension(raw):
+        score += 2  # an extension is a specific, dialable destination
+    score += _phone_format_score(raw)[0]
+    if _is_malformed(raw):
+        score -= 8  # unbalanced-paren captures are unreliable
+    return (score, len(raw))
+
+
+def _normalize_phone_entry(
+    entry: tuple[str, bool, bool] | tuple[str, bool, bool, bool],
+) -> tuple[str, bool, bool, bool]:
+    """Fill in the structured-data flag for legacy 3-field phone entries."""
+    if len(entry) == 3:
+        phone, from_tel, on_contact = entry
+        return (phone, from_tel, on_contact, False)
+    return entry
+
+
+def _dedupe_best(
+    entries: Iterable[tuple[str, bool, bool] | tuple[str, bool, bool, bool]],
+    country: str | None = None,
+) -> list[tuple[str, bool, bool, bool]]:
+    """Keep the single best copy of each distinct number, in first-seen order.
+
+    ``entries`` are ``(phone, from_tel, on_contact[, from_structured])``
+    tuples; legacy 3-field entries are treated as non-structured.  The best
+    copy of a number is the one with the most readable formatting; ties are
+    broken by source quality.  Source signals (tel: link, Contact page,
+    structured data) are facts about the destination, so they are aggregated
+    across every copy even when a different, more readable copy gets
+    displayed.
+    """
+
+    def _entry_key(
+        entry: tuple[str, bool, bool, bool],
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        phone, from_tel, on_contact, from_structured = entry
+        return (
+            _phone_format_score(phone),
+            _phone_quality(phone, from_tel, on_contact, from_structured),
+        )
+
+    best: dict[str, tuple[str, bool, bool, bool]] = {}
+    order: list[str] = []
+    for raw_entry in entries:
+        phone, from_tel, on_contact, from_structured = _normalize_phone_entry(raw_entry)
+        phone = _strip_noise_suffix(phone, country)
+        key = _phone_dedup_key(phone, country)
+        if key not in best:
+            best[key] = (phone, from_tel, on_contact, from_structured)
+            order.append(key)
+        else:
+            shown, tel, contact, structured = best[key]
+            # A more readable copy can take over the display slot, but the
+            # source signals (tel: link, Contact page, structured data) are
+            # facts about the destination and always accumulate across its
+            # copies.
+            if _entry_key((phone, from_tel, on_contact, from_structured)) > _entry_key(
+                (shown, tel, contact, structured)
+            ):
+                shown = phone
+            best[key] = (
+                shown,
+                tel or from_tel,
+                contact or on_contact,
+                structured or from_structured,
+            )
+    return [best[key] for key in order]
+
+
+def dedupe_phones(phones: Iterable[str], country: str | None = None) -> list[str]:
+    """Collapse duplicate phone formats to one readable copy per number.
+
+    Multiple formats of the same number (e.g. ``(310) 749-8797``,
+    ``3107498797``, ``+13107498797``) are recognized via a digit-only
+    comparison key and reduced to the most human-readable format, while
+    genuinely different numbers (different departments/lines) are preserved.
+    First-seen order is kept; only the format upgrades to the most readable.
+    """
+    entries = ((p, False, False) for p in phones)
+    return [p for p, _, _, _ in _dedupe_best(entries, country)]
+
+
+def _format_au(raw: str, main: str) -> str:
+    """Return the export form of an Australian number.
+
+    Geographic and mobile numbers normalize to the international ``+61`` form
+    (``0403 454 199`` -> ``+61 403 454 199``, ``02 9351 1111`` ->
+    ``+61 2 9351 1111``), while 1300/1800 service numbers stay in their
+    domestic form (``1300 799 751``).  Unknown AU shapes are returned raw.
+    """
+    if main.startswith("0"):
+        national = main
+    elif main.startswith("61"):
+        national = main[2:] if len(main) == 12 else "0" + main[2:]
+    elif main.startswith(("13", "180")):
+        national = main  # bare domestic service number: 1300799751
+    else:
+        return raw  # not an AU shape we recognize
+    if national.startswith(("13", "180")):
+        # Service numbers keep their domestic form: 1300 799 751.
+        return f"{national[:4]} {national[4:7]} {national[7:]}"
+    if national.startswith("04"):
+        intl = national[1:]  # drop the trunk 0: 0403 454 199 -> 403 454 199
+        return f"+61 {intl[:3]} {intl[3:6]} {intl[6:]}"
+    if national.startswith(("02", "03", "07", "08")):
+        return f"+61 {national[1]} {national[2:6]} {national[6:]}"
+    return raw
+
+
+def format_phone(raw: str, country: str | None = None) -> str:
+    """Normalize a phone for export, keeping it internationally dialable.
+
+    US/Canada numbers (with or without a leading ``1`` or ``+1``) are
+    normalized to ``+1 (AAA) BBB-CCCC`` so exported sheets show one clean
+    format.  Australian numbers (with an ``au`` hint, a ``+61`` prefix, or a
+    bare ``04``/``13``/``180`` national shape) normalize geographic and mobile
+    numbers to the international ``+61`` form while 1300/1800 service numbers
+    stay domestic.  Numbers that already carry a non-US, non-AU country code
+    (``+44 ...``, ``+63 ...``) and bare local numbers without a country code
+    are preserved exactly as written; an extension suffix is kept verbatim.
+    Runs after dedup and ranking, so it only shapes the exported copy.
+    """
+    main = _main_number_digits(raw, country)
+    ext = _extension_text(raw)
+    if _au_active(country, raw, main):
+        formatted = _format_au(raw, main)
+    elif len(main) == 11 and main.startswith("1") and main[1] not in "01":
+        national = main[1:]  # +1 / 1-... US or Canada number
+        formatted = f"+1 ({national[:3]}) {national[3:6]}-{national[6:]}"
+    elif not raw.startswith("+") and len(main) == 10 and main[0] not in "01":
+        national = main  # bare US local number
+        formatted = f"+1 ({national[:3]}) {national[3:6]}-{national[6:]}"
+    else:
+        return raw  # non-US country code, or an unknown local shape
+    return formatted + (f" {ext}" if ext else "")
+
+
+def rank_phones(
+    entries: Iterable[tuple[str, bool, bool] | tuple[str, bool, bool, bool]],
+    limit: int = 2,
+    country: str | None = None,
+) -> list[str]:
+    """Dedup, rank, format, and cap the phone numbers to export for one business.
+
+    Distinct numbers are sorted by :func:`_phone_quality` (best first), at
+    most ``limit`` are returned, and each is normalized by
+    :func:`format_phone` for a consistent export format.  ``entries`` are
+    ``(phone, from_tel, on_contact)`` triples (or 4-tuples with a
+    ``from_structured`` flag), e.g. from :func:`_extract_phones_scored` with
+    the contact-page flag set.
+    """
+    deduped = _dedupe_best(entries, country)
+    deduped.sort(key=lambda e: _phone_quality(*e), reverse=True)
+    return [format_phone(p, country) for p, _, _, _ in deduped[:limit]]
 
 def extract_location(page: ParsedPage) -> str | None:
     for key, val in page.meta.items():
@@ -240,12 +798,19 @@ class HeuristicHTMLParser(HTMLParser):
         self.skip_depth = 0
         self.in_title = False
         self.nav_or_header_depth = 0
+        self.ld_json_parts: list[str] = []
+        self._in_ld_json = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {name.lower(): value or "" for name, value in attrs}
         tag = tag.lower()
 
         if tag in {"script", "style", "noscript", "template", "svg"}:
+            if tag == "script" and attr_map.get("type", "").lower().startswith(
+                "application/ld+json"
+            ):
+                self._in_ld_json = True
+                return
             self.skip_depth += 1
             return
 
@@ -281,6 +846,10 @@ class HeuristicHTMLParser(HTMLParser):
             self.skip_depth -= 1
             return
 
+        if tag == "script" and self._in_ld_json:
+            self._in_ld_json = False
+            return
+
         if tag == "a" and self.current_link:
             parts = self.current_link.get("parts", [])
             self.links.append(
@@ -312,6 +881,10 @@ class HeuristicHTMLParser(HTMLParser):
         if self.skip_depth:
             return
 
+        if self._in_ld_json:
+            self.ld_json_parts.append(data)
+            return
+
         text = unescape(data).strip()
         if not text:
             return
@@ -339,6 +912,7 @@ class HeuristicHTMLParser(HTMLParser):
             meta=self.meta,
             elements=self.elements,
             text_parts=self.text_parts,
+            ld_json=self.ld_json_parts,
         )
 
 
@@ -595,14 +1169,25 @@ def fetch_homepage(raw_url: str) -> ParsedPage:
     raise ValueError("No URL was provided.")
 
 
-def scrape_company(url: str, include_contact_pages: bool = True) -> dict[str, object]:
+def scrape_company(
+    url: str,
+    include_contact_pages: bool = True,
+    country: str | None = None,
+) -> dict[str, object]:
     home = fetch_homepage(url)
     contact_links = find_contact_links(home)
 
     emails = extract_emails(home)
     services = extract_services(home)
-    phones = extract_phones(home)
+    # Scored phone entries: (phone, from_tel, on_contact, from_structured).
+    # Contact-page numbers are flagged so ranking prefers them over
+    # homepage-only numbers.
+    phone_entries = [(p, ft, False, fs) for p, ft, fs in _extract_phones_scored(home, country)]
     location = extract_location(home)
+    # A caller-supplied country hint wins; otherwise derive one from the page
+    # location so phone validation/normalization matches the region.
+    if not country:
+        country = _country_code(location)
     socials = extract_socials(home)
 
     if include_contact_pages:
@@ -613,7 +1198,9 @@ def scrape_company(url: str, include_contact_pages: bool = True) -> dict[str, ob
                 continue
             emails.extend(extract_emails(contact_page))
             services.extend(extract_services(contact_page))
-            phones.extend(extract_phones(contact_page))
+            phone_entries.extend(
+                (p, ft, True, fs) for p, ft, fs in _extract_phones_scored(contact_page, country)
+            )
             
             contact_socials = extract_socials(contact_page)
             for k, v in contact_socials.items():
@@ -637,7 +1224,8 @@ def scrape_company(url: str, include_contact_pages: bool = True) -> dict[str, ob
 
     unique_emails = unique_in_order(emails)
     unique_services = unique_in_order(services)
-    unique_phones = unique_in_order(phones)
+    # Export at most the two highest-quality numbers for cleaner lead sheets.
+    unique_phones = rank_phones(phone_entries, limit=2, country=country)
 
     social_values = [v for v in socials.values() if v]
     all_socials_str = ", ".join(social_values)

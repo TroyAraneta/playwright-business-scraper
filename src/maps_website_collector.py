@@ -380,7 +380,7 @@ def _scrape_single_website(row: dict[str, str]) -> dict[str, str]:
     """
     website = row["website"]
     try:
-        result = scrape_company(website)
+        result = scrape_company(website, country=row.get("search_location"))
     except Exception as error:
         return {
             **row,

@@ -47,3 +47,7 @@ logs/outputs/
 !src/maps_batch_gui.spec
 *.env
 .env.*
+
+# Google Service Account
+credentials/
+*.json

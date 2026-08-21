@@ -18,7 +18,14 @@ from app import scrape_company
 # It lives in the same module that provides ``collect_websites_from_google_maps``.
 from maps_website_collector import scrape_websites
 from maps_website_collector import collect_websites_from_google_maps
-from sheets import append_rejected, download_processed_cache, send_result_to_sheet, write_summary_sheet
+from sheets import (
+    append_rejected_rows,
+    download_processed_cache,
+    is_timeout_error,
+    resolve_credentials_path,
+    send_result_to_sheet,
+    write_summary_sheet,
+)
 
 
 # ---- Windows power-management API (keep screen awake) ----
@@ -232,12 +239,25 @@ class MapsBatchLeadApp(tk.Tk):
         self.columns_list = list(self.settings.get("columns") or DEFAULT_COLUMNS)
 
         self.query_var = tk.StringVar(value=str(self.settings.get("query") or "marketing agency"))
-        self.location_queue: list[str] = list(self.settings.get("location_queue") or self.settings.get("location") and [str(self.settings.get("location"))] or [])
+        stored_locations = self.settings.get("location_queue")
+        if not stored_locations:
+            stored_locations = [str(self.settings.get("location"))] if self.settings.get("location") else []
+        self.location_queue: list[str] = []
+        for entry in stored_locations:
+            self.location_queue.extend(self._parse_locations(str(entry)))
         self.location_entry_var = tk.StringVar()
         self._batch_location_idx = -1
         self.max_results_var = tk.StringVar(value=str(self.settings.get("max_results") or 50))
         self.webhook_var = tk.StringVar(value=str(self.settings.get("webhook_url") or ""))
-        self.credentials_path_var = tk.StringVar(value=str(self.settings.get("credentials_path") or ""))
+        stored_credentials = str(self.settings.get("credentials_path") or "")
+        try:
+            # Normalize a stale stored path (e.g. pre-move root location) so the
+            # UI shows a working path. If nothing resolves, keep the stored value;
+            # the sheet operations surface the actionable error at run time.
+            stored_credentials = resolve_credentials_path(stored_credentials)
+        except FileNotFoundError:
+            pass
+        self.credentials_path_var = tk.StringVar(value=stored_credentials)
         self.spreadsheet_id_var = tk.StringVar(value=str(self.settings.get("spreadsheet_id") or ""))
         self.col_header_var = tk.StringVar()
         self.headless_var = tk.BooleanVar(value=False)
@@ -485,12 +505,22 @@ class MapsBatchLeadApp(tk.Tk):
 
     # ---- Location queue management ----
 
+    @staticmethod
+    def _parse_locations(text: str) -> list[str]:
+        """Split location text into trimmed, non-blank entries (one per line).
+
+        Mirrors gui.py's parsing so a multiline paste (or a stored queue element
+        containing embedded newlines) is processed as one location per line
+        instead of one giant string.
+        """
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
     def add_location(self) -> None:
-        location = self.location_entry_var.get().strip()
-        if not location:
+        locations = self._parse_locations(self.location_entry_var.get())
+        if not locations:
             messagebox.showwarning("Empty", "Enter a location name first.")
             return
-        self.location_queue.append(location)
+        self.location_queue.extend(locations)
         self.location_entry_var.set("")
         self.location_entry.focus_set()
         self.refresh_queue_display()
@@ -711,6 +741,51 @@ class MapsBatchLeadApp(tk.Tk):
         _awake = self.keep_awake_var.get()
         if _awake:
             _prevent_sleep()
+
+        # --- Rejected-lead write batching ---
+        # All rejected rows in a batch share one schema (the configured columns
+        # + "Reject Reason"), so they are buffered here and flushed with a
+        # single append_rows() request instead of one append_row() per lead —
+        # that keeps big batches under the Sheets API's per-minute write quota.
+        _reject_flush_size = 50
+        _rejected_headers: list[str] | None = None
+        _rejected_buffer: list[list[str]] = []
+
+        def _flush_rejected() -> None:
+            """Write buffered rejected rows to the Rejected sheet in one request."""
+            nonlocal _rejected_headers, _rejected_buffer
+            if not _rejected_buffer or not _rejected_headers:
+                _rejected_buffer = []
+                return
+            headers, rows = _rejected_headers, _rejected_buffer
+            _rejected_headers = None
+            _rejected_buffer = []
+            self.worker_queue.put((
+                "log",
+                f"Writing {len(rows)} rejected row(s) to the Rejected sheet...",
+            ))
+            try:
+                append_rejected_rows(credentials_path, spreadsheet_id, headers, rows)
+            except Exception as _exc:
+                _cause = getattr(_exc, '__cause__', None) or getattr(_exc, '__context__', None)
+                _detail = f": {_cause}" if _cause else ""
+                if is_timeout_error(_exc):
+                    self.worker_queue.put((
+                        "log",
+                        "Rejected write timed out: "
+                        f"{_exc}{_detail}\n"
+                        "The write MAY have succeeded server-side — the request was sent but "
+                        "the response never arrived. Do NOT blindly retry this batch: "
+                        "append_rows() is not idempotent and a retry could duplicate rejected rows.",
+                    ))
+                else:
+                    self.worker_queue.put(("log", f"Rejected write error: {_exc}{_detail}"))
+                return
+            self.worker_queue.put((
+                "log",
+                f"✓ Wrote {len(rows)} rejected row(s) to the Rejected sheet.",
+            ))
+
         try:
             start_time = time.time()
             total_location_count = len(locations)
@@ -745,20 +820,31 @@ class MapsBatchLeadApp(tk.Tk):
                     "No credentials_path / spreadsheet_id configured — duplicate prevention disabled. "
                     "Set Service Account JSON and Spreadsheet ID to enable caching."))
 
-            # --- Helper: append a rejected lead to the Rejected sheet (non-blocking) ---
+            # --- Helper: buffer a rejected lead; flushed to the sheet in batches ---
             def _reject(name: str, site: str, loc: str, reason: str,
                         field_values: dict[str, str] | None = None,
                         reject_columns: list[dict[str, str]] | None = None) -> None:
-                """Append a lead to the Rejected sheet; logs errors."""
+                """Buffer a lead for the Rejected sheet; logs errors on flush."""
+                nonlocal _rejected_headers
                 if not credentials_path or not spreadsheet_id:
                     return
-                try:
-                    append_rejected(credentials_path, spreadsheet_id, name, site, loc, reason,
-                                    columns=reject_columns, field_values=field_values)
-                except Exception as _exc:
-                    _cause = getattr(_exc, '__cause__', None) or getattr(_exc, '__context__', None)
-                    _detail = f": {_cause}" if _cause else ""
-                    self.worker_queue.put(("log", f"Rejected write error: {_exc}{_detail}"))
+                if reject_columns and field_values:
+                    # --- Rich row: same columns as Accepted + Reject Reason ---
+                    headers = [str(col["header"]) for col in reject_columns] + ["Reject Reason"]
+                    row = [field_values.get(str(col["field"]), "") for col in reject_columns] + [reason]
+                else:
+                    # --- Legacy: minimal columns ---
+                    headers = ["Business Name", "Website", "Search Location", "Reject Reason", "Date Added"]
+                    row = [name, site, loc, reason, datetime.now().isoformat()]
+                if _rejected_headers is None:
+                    _rejected_headers = headers
+                elif _rejected_headers != headers:
+                    # Schema changed mid-batch: flush the old schema first.
+                    _flush_rejected()
+                    _rejected_headers = headers
+                _rejected_buffer.append(row)
+                if len(_rejected_buffer) >= _reject_flush_size:
+                    _flush_rejected()
 
             for loc_idx, location in enumerate(locations):
                 if self.stop_requested.is_set() or self.stop_scraping.is_set():
@@ -1056,6 +1142,8 @@ class MapsBatchLeadApp(tk.Tk):
 
             self.worker_queue.put(("done", f"Completed {all_qualified} leads across {total_location_count} locations."))
         finally:
+            # Flush any rejected rows still buffered (normal end, stop, or error).
+            _flush_rejected()
             if _awake:
                 _restore_sleep()
 

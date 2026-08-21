@@ -97,7 +97,6 @@ class CompanyScraperApp(tk.Tk):
         self.homepage_only_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Enter a website URL to begin.")
         self.maps_query_var = tk.StringVar(value="marketing agency")
-        self.maps_location_var = tk.StringVar(value="Austin Texas")
         self.maps_max_results_var = tk.StringVar(value="50")
         self.maps_headless_var = tk.BooleanVar(value=False)
 
@@ -222,8 +221,22 @@ class CompanyScraperApp(tk.Tk):
         ttk.Label(maps_frame, text="Business service:").grid(row=0, column=0, sticky=tk.W, padx=(0, 6), pady=4)
         ttk.Entry(maps_frame, textvariable=self.maps_query_var, font=("Segoe UI", 9)).grid(row=0, column=1, sticky=tk.EW, pady=4)
 
-        ttk.Label(maps_frame, text="Location:").grid(row=0, column=2, sticky=tk.W, padx=(10, 6), pady=4)
-        ttk.Entry(maps_frame, textvariable=self.maps_location_var, font=("Segoe UI", 9)).grid(row=0, column=3, sticky=tk.EW, pady=4)
+        ttk.Label(maps_frame, text="Locations (one per line)").grid(row=0, column=2, sticky=tk.W, padx=(10, 6), pady=4)
+        locations_frame = ttk.Frame(maps_frame)
+        locations_frame.grid(row=0, column=3, rowspan=2, sticky=tk.EW, pady=4)
+        self.maps_locations_text = tk.Text(
+            locations_frame,
+            height=4,
+            width=22,
+            font=("Segoe UI", 9),
+            wrap=tk.WORD,
+            undo=True,
+        )
+        locations_scroll = ttk.Scrollbar(locations_frame, orient=tk.VERTICAL, command=self.maps_locations_text.yview)
+        self.maps_locations_text.configure(yscrollcommand=locations_scroll.set)
+        self.maps_locations_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        locations_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.maps_locations_text.insert("1.0", "Austin Texas")
 
         ttk.Label(maps_frame, text="Max businesses:").grid(row=1, column=0, sticky=tk.W, padx=(0, 6), pady=4)
         ttk.Spinbox(maps_frame, from_=1, to=100, textvariable=self.maps_max_results_var, width=8).grid(row=1, column=1, sticky=tk.W, pady=4)
@@ -672,6 +685,11 @@ class CompanyScraperApp(tk.Tk):
             payload_values[header_name] = field_values.get(field_code, "")
         return headers, payload_values
 
+    def _parse_locations(self) -> list[str]:
+        """Return the non-empty, trimmed location lines from the textarea."""
+        raw = self.maps_locations_text.get("1.0", tk.END)
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+
     def start_maps_batch(self) -> None:
         if collect_websites_from_google_maps is None:
             messagebox.showerror(
@@ -682,7 +700,7 @@ class CompanyScraperApp(tk.Tk):
 
         webhook_url = self.sheet_webhook_var.get().strip()
         query = self.maps_query_var.get().strip()
-        location = self.maps_location_var.get().strip()
+        locations = self._parse_locations()
 
         try:
             max_results = int(self.maps_max_results_var.get().strip())
@@ -693,8 +711,8 @@ class CompanyScraperApp(tk.Tk):
         if not webhook_url:
             messagebox.showwarning("Configuration Needed", "Paste your Google Sheet Webhook URL first.")
             return
-        if not query or not location:
-            messagebox.showwarning("Search Needed", "Enter both a business service and a location.")
+        if not query or not locations:
+            messagebox.showwarning("Search Needed", "Enter both a business service and at least one location.")
             return
         if max_results < 1 or max_results > 100:
             messagebox.showwarning("Invalid Range", "Use a value from 1 to 100.")
@@ -704,11 +722,11 @@ class CompanyScraperApp(tk.Tk):
         self.stop_batch_requested.clear()
         self.maps_batch_button.configure(state=tk.DISABLED)
         self.stop_maps_batch_button.configure(state=tk.NORMAL)
-        self.status_var.set("Starting Google Maps batch...")
+        self.status_var.set(f"Starting Google Maps batch for {len(locations)} location(s)...")
 
         thread = threading.Thread(
             target=self.maps_batch_in_background,
-            args=(query, location, max_results, webhook_url, self.maps_headless_var.get(), list(self.columns_list)),
+            args=(query, locations, max_results, webhook_url, self.maps_headless_var.get(), list(self.columns_list)),
             daemon=True,
         )
         thread.start()
@@ -720,79 +738,96 @@ class CompanyScraperApp(tk.Tk):
     def maps_batch_in_background(
         self,
         query: str,
-        location: str,
+        locations: list[str],
         max_results: int,
         webhook_url: str,
         headless: bool,
         columns: list[dict[str, str]],
     ) -> None:
+        total_location_count = len(locations)
+        leads_processed = 0
         try:
-            self.batch_queue.put(("status", f"Collecting websites from Google Maps: {query} in {location}"))
-            websites = collect_websites_from_google_maps(
-                query=query,
-                location=location,
-                max_results=max_results,
-                headed=not headless,
-                slow_mo_ms=80,
-            )
-            self.batch_queue.put(("status", f"Collected {len(websites)} websites. Scraping and exporting..."))
-
-            for index, lead in enumerate(websites, start=1):
-                if self.stop_batch_requested.is_set():
-                    self.batch_queue.put(("done", f"Stopped after {index - 1} leads."))
-                    return
-
-                business_name = str(lead.get("business_name") or "")
-                website = str(lead.get("website") or "")
-                maps_url = str(lead.get("maps_url") or "")
-                self.batch_queue.put(("status", f"[{index}/{len(websites)}] Scraping {business_name or website}"))
-
-                scraped = None
-                error = ""
-                try:
-                    scraped = scrape_company(website)
-                except Exception as exc:
-                    error = str(exc)
-
-                field_values = self.values_from_scraped_result(
-                    scraped,
-                    source_url=website,
-                    forced_location=location,
-                    maps_business_name=business_name,
-                    maps_url=maps_url,
-                    error=error,
+            for loc_idx, location in enumerate(locations, start=1):
+                self.batch_queue.put(
+                    ("status", f"Running location {loc_idx} of {total_location_count} / {location}")
                 )
 
-                # -- Check required fields: skip if any required field is missing ---
-                missing_required = []
-                for col in columns:
-                    if col.get("required", False):
-                        field_code = str(col.get("field") or "").strip()
-                        fv = field_values.get(field_code, "")
-                        if not fv.strip() or fv.strip().lower() in ("n/a", "contact form only"):
-                            missing_required.append(field_code)
-
-                if missing_required:
-                    self.batch_queue.put(
-                        (
-                            "status",
-                            f"SKIPPED ({business_name or website}) — missing required field(s): "
-                            f"{', '.join(missing_required)}",
-                        )
+                try:
+                    websites = collect_websites_from_google_maps(
+                        query=query,
+                        location=location,
+                        max_results=max_results,
+                        headed=not headless,
+                        slow_mo_ms=80,
                     )
+                except Exception as exc:
+                    self.batch_queue.put(("status", f"Location failed ({location}): {exc}"))
                     continue
 
-                headers, payload_values = self.build_sheet_payload(field_values, columns)
+                self.batch_queue.put(
+                    ("status", f"Collected {len(websites)} websites for {location}. Scraping and exporting...")
+                )
 
-                try:
-                    send_result_to_sheet(webhook_url, headers, payload_values)
-                except Exception as exc:
-                    self.batch_queue.put(("status", f"Sheet export failed for {business_name or website}: {exc}"))
-                else:
-                    self.batch_queue.put(("preview", field_values))
-                    self.batch_queue.put(("status", f"Sent {business_name or website} to Google Sheets."))
+                for index, lead in enumerate(websites, start=1):
+                    if self.stop_batch_requested.is_set():
+                        self.batch_queue.put(("done", f"Stopped after {leads_processed} leads."))
+                        return
 
-            self.batch_queue.put(("done", f"Maps batch completed: {len(websites)} leads processed."))
+                    leads_processed += 1
+
+                    business_name = str(lead.get("business_name") or "")
+                    website = str(lead.get("website") or "")
+                    maps_url = str(lead.get("maps_url") or "")
+                    self.batch_queue.put(("status", f"[{index}/{len(websites)}] Scraping {business_name or website}"))
+
+                    scraped = None
+                    error = ""
+                    try:
+                        scraped = scrape_company(website, country=location)
+                    except Exception as exc:
+                        error = str(exc)
+
+                    field_values = self.values_from_scraped_result(
+                        scraped,
+                        source_url=website,
+                        forced_location=location,
+                        maps_business_name=business_name,
+                        maps_url=maps_url,
+                        error=error,
+                    )
+
+                    # -- Check required fields: skip if any required field is missing ---
+                    missing_required = []
+                    for col in columns:
+                        if col.get("required", False):
+                            field_code = str(col.get("field") or "").strip()
+                            fv = field_values.get(field_code, "")
+                            if not fv.strip() or fv.strip().lower() in ("n/a", "contact form only"):
+                                missing_required.append(field_code)
+
+                    if missing_required:
+                        self.batch_queue.put(
+                            (
+                                "status",
+                                f"SKIPPED ({business_name or website}) — missing required field(s): "
+                                f"{', '.join(missing_required)}",
+                            )
+                        )
+                        continue
+
+                    headers, payload_values = self.build_sheet_payload(field_values, columns)
+
+                    try:
+                        send_result_to_sheet(webhook_url, headers, payload_values)
+                    except Exception as exc:
+                        self.batch_queue.put(("status", f"Sheet export failed for {business_name or website}: {exc}"))
+                    else:
+                        self.batch_queue.put(("preview", field_values))
+                        self.batch_queue.put(("status", f"Sent {business_name or website} to Google Sheets."))
+
+            self.batch_queue.put(
+                ("done", f"Maps batch completed: {leads_processed} leads processed across {total_location_count} locations.")
+            )
         except Exception as exc:
             self.batch_queue.put(("done", f"Maps batch failed: {exc}"))
 

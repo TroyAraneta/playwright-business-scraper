@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
-  <img src="https://img.shields.io/badge/Tests-13%20passing-brightgreen" alt="Tests passing">
+  <img src="https://img.shields.io/badge/Tests-12%20passing-brightgreen" alt="Tests passing">
 </p>
 
 ---
